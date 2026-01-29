@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# vetorizar_hibrido_pad_cutline.py
+#
+# Copyright (C) 2026  Gustavo de Tarso
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# Author: Gustavo de Tarso
+# License: GPL-3.0-or-later
+#
+# ------------------------------------------------------------
+# Core: gera SVG (cores fiéis via PNG embutido) + cutline/borda vetorial
+# Exporta PDF/EPS via Inkscape, cria ZIP e manifesto.txt.
+#
+# Semântica de presets (VOTO):
+#   --preset = NOME do preset no JSON
+#   preset["mode"] define sticker|banner
+# Merge:
+#   defaults -> preset -> CLI  (CLI sempre vence)
+# ------------------------------------------------------------
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# ----------------------------
+# Defaults globais (podem ser sobrescritos por preset e/ou CLI)
+# ----------------------------
+DEFAULTS: Dict[str, Any] = {
+    "mode": "sticker",               # sticker|banner
+    "sizes": [],                     # lista de strings tipo "7cmx7cm"
+    "png_dpi": 600,
+    "bg_fuzz": 10,
+    "flatten": False,
+
+    "cutline": True,
+    "cutline_layer_name": "CutContour",
+    "cutline_color": "#FF00FF",
+    "cutline_mm": 0.25,
+    "cutline_shape": "auto",         # auto|auto_geom|circle|ellipse
+    "cutline_margin_mm": 3.0,
+    "circle_tolerance_ratio": 0.03,  # tolerância para decidir círculo vs elipse (auto)
+
+    "border": True,
+    "border_layer_name": "BORDER_WHITE",
+    "border_color": "#FFFFFF",
+    "border_mm": 2.5,
+
+    "pdf": True,
+    "eps": False,
+    "zip": True,
+    "debug": False,
+}
+
+VALID_UNITS = {"mm", "cm", "m", "in"}
+SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|m|in)\s*x\s*([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|m|in)\s*$", re.I)
+
+
+# ----------------------------
+# Helpers
+# ----------------------------
+def die(msg: str, code: int = 1) -> None:
+    print(f"ERRO: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def have_bin(name: str) -> bool:
+    from shutil import which
+    return which(name) is not None
+
+
+def run(cmd: List[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    if capture:
+        return subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.run(cmd, check=check)
+
+
+def ensure_dir(p: Path) -> None:
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def write_text(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        out[k] = v
+    return out
+
+
+def load_presets_json(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        die(f"Arquivo de presets não encontrado: {path}")
+    try:
+        data = json.loads(read_text(path))
+    except Exception as e:
+        die(f"Falha lendo JSON: {e}")
+    if not isinstance(data, dict):
+        die("presets.json inválido: raiz não é objeto.")
+    if "presets" not in data or not isinstance(data["presets"], dict):
+        die("presets.json inválido: campo 'presets' ausente ou inválido.")
+    return data
+
+
+def list_presets(preset_data: Dict[str, Any]) -> None:
+    presets = preset_data.get("presets", {})
+    names = sorted(presets.keys())
+    print("Presets disponíveis:")
+    for n in names:
+        desc = ""
+        if isinstance(presets[n], dict):
+            desc = presets[n].get("description", "") or ""
+        print(f" - {n}" + (f"  :: {desc}" if desc else ""))
+
+
+def cli_overrides(args: argparse.Namespace) -> Dict[str, Any]:
+    o: Dict[str, Any] = {}
+    # Apenas se o usuário forneceu explicitamente.
+    if args.mode is not None:
+        o["mode"] = args.mode
+    if args.sizes:
+        o["sizes"] = args.sizes
+    if args.png_dpi is not None:
+        o["png_dpi"] = args.png_dpi
+    if args.bg_fuzz is not None:
+        o["bg_fuzz"] = args.bg_fuzz
+    if args.flatten:
+        o["flatten"] = True
+
+    # cutline/border flags
+    if args.cutline is True:
+        o["cutline"] = True
+    if args.no_cutline is True:
+        o["cutline"] = False
+
+    if args.border is True:
+        o["border"] = True
+    if args.no_border is True:
+        o["border"] = False
+
+    if args.cutline_layer_name is not None:
+        o["cutline_layer_name"] = args.cutline_layer_name
+    if args.cutline_color is not None:
+        o["cutline_color"] = args.cutline_color
+    if args.cutline_mm is not None:
+        o["cutline_mm"] = args.cutline_mm
+    if args.cutline_shape is not None:
+        o["cutline_shape"] = args.cutline_shape
+    if args.cutline_margin_mm is not None:
+        o["cutline_margin_mm"] = args.cutline_margin_mm
+    if args.circle_tolerance_ratio is not None:
+        o["circle_tolerance_ratio"] = args.circle_tolerance_ratio
+
+    if args.border_layer_name is not None:
+        o["border_layer_name"] = args.border_layer_name
+    if args.border_color is not None:
+        o["border_color"] = args.border_color
+    if args.border_mm is not None:
+        o["border_mm"] = args.border_mm
+
+    if args.pdf:
+        o["pdf"] = True
+    if args.eps:
+        o["eps"] = True
+
+    if args.zip:
+        o["zip"] = True
+    if args.no_zip:
+        o["zip"] = False
+
+    if args.debug:
+        o["debug"] = True
+
+    return o
+
+
+# ----------------------------
+# Unidades / tamanhos
+# ----------------------------
+def parse_size(size_str: str) -> Tuple[float, float, str]:
+    m = SIZE_RE.match(size_str)
+    if not m:
+        die(f"Tamanho inválido: {size_str} (ex: 7cmx7cm, 70mmx70mm, 1inx1in)")
+    w = float(m.group(1))
+    u1 = m.group(2).lower()
+    h = float(m.group(3))
+    u2 = m.group(4).lower()
+    if u1 != u2:
+        die(f"Unidades diferentes não suportadas em '{size_str}'. Use a mesma unidade.")
+    if u1 not in VALID_UNITS:
+        die(f"Unidade inválida em '{size_str}'. Use mm|cm|m|in.")
+    return w, h, u1
+
+
+def size_to_mm(w: float, h: float, unit: str) -> Tuple[float, float]:
+    if unit == "mm":
+        return w, h
+    if unit == "cm":
+        return w * 10.0, h * 10.0
+    if unit == "m":
+        return w * 1000.0, h * 1000.0
+    if unit == "in":
+        return w * 25.4, h * 25.4
+    die(f"Unidade desconhecida: {unit}")
+    return 0.0, 0.0
+
+
+def mm_to_px(mm: float, dpi: int) -> int:
+    inches = mm / 25.4
+    return int(round(inches * dpi))
+
+
+# ----------------------------
+# Imagem / ImageMagick / Inkscape
+# ----------------------------
+def imagemagick_convert_cmd() -> Optional[List[str]]:
+    # prefer "convert" (debian) ou "magick convert" (novos)
+    if have_bin("convert"):
+        return ["convert"]
+    if have_bin("magick"):
+        return ["magick", "convert"]
+    return None
+
+
+def inkscape_cmd() -> Optional[List[str]]:
+    if have_bin("inkscape"):
+        return ["inkscape"]
+    return None
+
+
+def get_png_size_via_imagemagick(png_path: Path) -> Tuple[int, int]:
+    # usa identify se existir
+    if have_bin("identify"):
+        cp = run(["identify", "-format", "%w %h", str(png_path)], check=True, capture=True)
+        out = (cp.stdout or "").strip()
+        try:
+            w_s, h_s = out.split()
+            return int(w_s), int(h_s)
+        except Exception:
+            die(f"Falha lendo tamanho via identify: '{out}'")
+
+    # fallback: convert + info:
+    im = imagemagick_convert_cmd()
+    if not im:
+        die("Dependência faltando: ImageMagick (convert/identify/magick).")
+    # convert input -format "%w %h" info:
+    cmd = im + [str(png_path), "-format", "%w %h", "info:"]
+    cp = run(cmd, check=True, capture=True)
+    out = (cp.stdout or "").strip()
+    try:
+        w_s, h_s = out.split()
+        return int(w_s), int(h_s)
+    except Exception:
+        die(f"Falha lendo tamanho via ImageMagick: '{out}'")
+
+
+def remove_bg_to_png_alpha(inp: Path, out_png: Path, fuzz: int, flatten: bool) -> None:
+    """
+    Converte entrada para PNG RGBA e remove fundo branco (alpha).
+    flatten=True: remove alpha contra branco (algumas gráficas/fluxos exigem).
+    """
+    im = imagemagick_convert_cmd()
+    if not im:
+        die("Dependência faltando: ImageMagick (convert/magick).")
+
+    # Estratégia:
+    #  - define alpha via color key (white fuzz)
+    #  - remove white background e cria alpha
+    #  - (opcional) flatten contra branco
+    cmd = im + [
+        str(inp),
+        "-alpha", "on",
+        "-fuzz", f"{int(fuzz)}%",
+        "-transparent", "white",
+        str(out_png),
+    ]
+    run(cmd, check=True)
+
+    if flatten:
+        tmp = out_png.with_suffix(".flatten.png")
+        cmd2 = im + [
+            str(out_png),
+            "-background", "white",
+            "-alpha", "remove",
+            "-alpha", "off",
+            str(tmp),
+        ]
+        run(cmd2, check=True)
+        tmp.replace(out_png)
+
+
+def add_padding_png(inp_png: Path, out_png: Path, pad_px: int) -> None:
+    """
+    Adiciona padding transparente uniforme (px) em volta.
+    """
+    im = imagemagick_convert_cmd()
+    if not im:
+        die("Dependência faltando: ImageMagick (convert/magick).")
+
+    if pad_px <= 0:
+        shutil.copyfile(inp_png, out_png)
+        return
+
+    cmd = im + [
+        str(inp_png),
+        "-bordercolor", "none",
+        "-border", f"{pad_px}x{pad_px}",
+        str(out_png),
+    ]
+    run(cmd, check=True)
+
+
+def svg_embed_png_base64(png_path: Path) -> str:
+    data = png_path.read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def export_via_inkscape(svg_path: Path, pdf_path: Optional[Path], eps_path: Optional[Path]) -> None:
+    ink = inkscape_cmd()
+    if not ink:
+        die("Dependência faltando: Inkscape (inkscape).")
+
+    # Inkscape 1.x: garante export pela área da página (page box) para manter o tamanho físico correto.
+    # Em versões mais antigas, --export-type/--export-area-page pode falhar; fazemos fallback.
+    def _try(cmd: List[str]) -> bool:
+        try:
+            run(cmd, check=True)
+            return True
+        except subprocess.CalledProcessError:
+            return False
+
+    if pdf_path:
+        cmd1 = ink + [str(svg_path), "--export-type=pdf", "--export-area-page", "--export-filename", str(pdf_path)]
+        if not _try(cmd1):
+            cmd2 = ink + [str(svg_path), "--export-area-page", "--export-filename", str(pdf_path)]
+            if not _try(cmd2):
+                cmd3 = ink + [str(svg_path), "--export-filename", str(pdf_path)]
+                run(cmd3, check=True)
+
+    if eps_path:
+        cmd1 = ink + [str(svg_path), "--export-type=eps", "--export-area-page", "--export-filename", str(eps_path)]
+        if not _try(cmd1):
+            cmd2 = ink + [str(svg_path), "--export-area-page", "--export-filename", str(eps_path)]
+            if not _try(cmd2):
+                cmd3 = ink + [str(svg_path), "--export-type=eps", "--export-filename", str(eps_path)]
+                run(cmd3, check=True)
+
+
+# ----------------------------
+# Geometria cutline (circle vs ellipse)
+# ----------------------------
+def choose_circle_or_ellipse(width_mm: float, height_mm: float, tol_ratio: float) -> str:
+    """
+    Se width e height são 'quase iguais', retorna circle; senão ellipse.
+    tol_ratio = |w-h|/max(w,h) <= tol_ratio
+    """
+    if width_mm <= 0 or height_mm <= 0:
+        return "ellipse"
+    ratio = abs(width_mm - height_mm) / max(width_mm, height_mm)
+    return "circle" if ratio <= tol_ratio else "ellipse"
+
+
+def build_cut_shape(cfg: Dict[str, Any], width_mm: float, height_mm: float) -> str:
+    shape = str(cfg.get("cutline_shape", "auto"))
+    if shape == "circle":
+        return "circle"
+    if shape == "ellipse":
+        return "ellipse"
+    if shape == "auto_geom":
+        return choose_circle_or_ellipse(width_mm, height_mm, float(cfg.get("circle_tolerance_ratio", 0.03)))
+    # auto: prefer circle when near-square, else ellipse
+    return choose_circle_or_ellipse(width_mm, height_mm, float(cfg.get("circle_tolerance_ratio", 0.03)))
+
+
+# ----------------------------
+# SVG builder
+# ----------------------------
+def build_svg(
+    out_svg: Path,
+    embedded_png: Path,
+    size_mm_w: float,
+    size_mm_h: float,
+    art_w_px: int,
+    art_h_px: int,
+    cfg: Dict[str, Any],
+) -> None:
+    """
+    FIX CRÍTICO (tamanho correto no Inkscape/PDF):
+
+    - width/height do <svg> em mm (tamanho físico)
+    - viewBox em 0..W x 0..H (1 unidade interna = 1 mm)
+
+    IMPORTANTE:
+      NÃO use "mm" em atributos internos (<image>, <circle>, <ellipse>, stroke-width).
+      Dentro do SVG, use só números (unitless), que valem em unidades do viewBox (mm).
+    """
+    href = svg_embed_png_base64(embedded_png)
+
+    def fmt(v: float) -> str:
+        s = f"{v:.6f}".rstrip("0").rstrip(".")
+        return s if s else "0"
+
+    def inset_radius(r: float, stroke: float) -> float:
+        return max(0.0, r - (stroke / 2.0))
+
+    img_tag = f"""
+  <image x="0" y="0" width="{fmt(size_mm_w)}" height="{fmt(size_mm_h)}"
+         preserveAspectRatio="none"
+         href="{href}"
+         xlink:href="{href}" />
+""".rstrip()
+
+    overlays: List[str] = []
+
+    if bool(cfg.get("border", False)):
+        border_mm = float(cfg.get("border_mm", 2.5))
+        border_color = str(cfg.get("border_color", "#FFFFFF"))
+        border_layer = str(cfg.get("border_layer_name", "BORDER_WHITE"))
+
+        shape = build_cut_shape(cfg, size_mm_w, size_mm_h)
+        cx, cy = size_mm_w / 2.0, size_mm_h / 2.0
+
+        if shape == "circle":
+            base_r = min(size_mm_w, size_mm_h) / 2.0
+            r = inset_radius(base_r, border_mm)
+            el = (
+                f'<circle cx="{fmt(cx)}" cy="{fmt(cy)}" r="{fmt(r)}" '
+                f'fill="none" stroke="{border_color}" stroke-width="{fmt(border_mm)}" />'
+            )
+        else:
+            base_rx, base_ry = size_mm_w / 2.0, size_mm_h / 2.0
+            rx = inset_radius(base_rx, border_mm)
+            ry = inset_radius(base_ry, border_mm)
+            el = (
+                f'<ellipse cx="{fmt(cx)}" cy="{fmt(cy)}" rx="{fmt(rx)}" ry="{fmt(ry)}" '
+                f'fill="none" stroke="{border_color}" stroke-width="{fmt(border_mm)}" />'
+            )
+
+        overlays.append(f"""
+  <g id="{border_layer}">
+    {el}
+  </g>
+""".rstrip())
+
+    if bool(cfg.get("cutline", False)):
+        cut_mm = float(cfg.get("cutline_mm", 0.25))
+        cut_color = str(cfg.get("cutline_color", "#FF00FF"))
+        cut_layer = str(cfg.get("cutline_layer_name", "CutContour"))
+
+        shape = build_cut_shape(cfg, size_mm_w, size_mm_h)
+        cx, cy = size_mm_w / 2.0, size_mm_h / 2.0
+
+        if shape == "circle":
+            base_r = min(size_mm_w, size_mm_h) / 2.0
+            r = inset_radius(base_r, cut_mm)
+            el = (
+                f'<circle cx="{fmt(cx)}" cy="{fmt(cy)}" r="{fmt(r)}" '
+                f'fill="none" stroke="{cut_color}" stroke-width="{fmt(cut_mm)}" />'
+            )
+        else:
+            base_rx, base_ry = size_mm_w / 2.0, size_mm_h / 2.0
+            rx = inset_radius(base_rx, cut_mm)
+            ry = inset_radius(base_ry, cut_mm)
+            el = (
+                f'<ellipse cx="{fmt(cx)}" cy="{fmt(cy)}" rx="{fmt(rx)}" ry="{fmt(ry)}" '
+                f'fill="none" stroke="{cut_color}" stroke-width="{fmt(cut_mm)}" />'
+            )
+
+        overlays.append(f"""
+  <g id="{cut_layer}">
+    {el}
+  </g>
+""".rstrip())
+
+    svg = f"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="{fmt(size_mm_w)}mm" height="{fmt(size_mm_h)}mm"
+     viewBox="0 0 {fmt(size_mm_w)} {fmt(size_mm_h)}">
+{img_tag}
+{os.linesep.join(overlays)}
+</svg>
+"""
+    write_text(out_svg, svg)
+
+
+# ----------------------------
+# Manifesto / ZIP
+# ----------------------------
+def build_manifest(cfg: Dict[str, Any], inp: Path, out_dir: Path, outputs: List[Path]) -> str:
+    lines = []
+    lines.append("Manifesto — Vetorizador Híbrido (PNG embutido + cutline/borda vetorial)")
+    lines.append(f"Autor: Gustavo de Tarso")
+    lines.append(f"Licença: GPL-3.0-or-later (software)")
+    lines.append("")
+    lines.append(f"Entrada: {inp}")
+    lines.append(f"Saída: {out_dir}")
+    lines.append("")
+    lines.append("Config (após merge defaults->preset->CLI):")
+    for k in sorted(cfg.keys()):
+        lines.append(f"  - {k}: {cfg[k]}")
+    lines.append("")
+    lines.append("Arquivos gerados:")
+    for p in outputs:
+        lines.append(f"  - {p.name}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def make_zip(zip_path: Path, folder: Path) -> None:
+    # inclui tudo menos o próprio zip se estiver no mesmo folder
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for p in folder.rglob("*"):
+            if p.is_dir():
+                continue
+            if p.resolve() == zip_path.resolve():
+                continue
+            z.write(p, arcname=p.relative_to(folder))
+
+
+# ----------------------------
+# Main
+# ----------------------------
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Gera SVG/PDF/EPS com PNG embutido (cores fiéis) + cutline/borda vetorial."
+    )
+    ap.add_argument("--in", dest="inp", required=True, help="Arquivo de entrada (jpg/png/webp).")
+    ap.add_argument("--preset-file", default=None, help="Arquivo JSON de presets (default: presets.json ao lado do script).")
+    ap.add_argument("--preset", default=None, help="Nome do preset a aplicar.")
+    ap.add_argument("--list-presets", action="store_true", help="Lista presets do JSON e sai.")
+
+    ap.add_argument("--mode", default=None, choices=["sticker", "banner"], help="Modo (sticker|banner).")
+    ap.add_argument("--sizes", action="append", default=[], help="Tamanho físico. Repita: --sizes 7cmx7cm")
+    ap.add_argument("--outdir", default=None, help="Diretório de saída. Default: pasta com nome do arquivo de entrada (stem).")
+
+    ap.add_argument("--png-dpi", type=int, default=None, help="DPI para raster embutido.")
+    ap.add_argument("--bg-fuzz", type=int, default=None, help="Fuzz (%) para remover fundo branco.")
+    ap.add_argument("--flatten", action="store_true", help="Achatamento: remove alpha contra branco (se a gráfica exigir).")
+
+    ap.add_argument("--cutline", action="store_true", help="Habilita cutline.")
+    ap.add_argument("--no-cutline", action="store_true", help="Desabilita cutline.")
+    ap.add_argument("--cutline-layer-name", default=None)
+    ap.add_argument("--cutline-color", default=None)
+    ap.add_argument("--cutline-mm", type=float, default=None)
+    ap.add_argument("--cutline-shape", default=None, choices=["auto", "auto_geom", "circle", "ellipse"])
+    ap.add_argument("--cutline-margin-mm", type=float, default=None)
+    ap.add_argument("--circle-tolerance-ratio", type=float, default=None)
+
+    ap.add_argument("--border", action="store_true", help="Habilita borda branca.")
+    ap.add_argument("--no-border", action="store_true", help="Desabilita borda branca.")
+    ap.add_argument("--border-layer-name", default=None)
+    ap.add_argument("--border-color", default=None)
+    ap.add_argument("--border-mm", type=float, default=None)
+
+    ap.add_argument("--pdf", action="store_true", help="Exporta PDF.")
+    ap.add_argument("--eps", action="store_true", help="Exporta EPS.")
+    ap.add_argument("--zip", action="store_true", help="Cria ZIP automático.")
+    ap.add_argument("--no-zip", action="store_true", help="Não cria ZIP.")
+    ap.add_argument("--debug", action="store_true", help="Preserva _work/ e imprime detalhes.")
+
+    args = ap.parse_args()
+
+    script_dir = Path(__file__).resolve().parent
+    preset_file = Path(args.preset_file).expanduser() if args.preset_file else (script_dir / "presets.json")
+    preset_data = load_presets_json(preset_file)
+
+    if args.list_presets:
+        list_presets(preset_data)
+        return
+
+    # config = defaults -> preset -> cli (CLI vence)
+    cfg = dict(DEFAULTS)
+
+    if args.preset:
+        presets = preset_data.get("presets", {})
+        if args.preset not in presets:
+            die(f"Preset não encontrado: {args.preset} (use --list-presets)")
+        preset_cfg = presets[args.preset]
+        if not isinstance(preset_cfg, dict):
+            die(f"Preset inválido: {args.preset}")
+        # remove metadados não operacionais
+        preset_cfg = dict(preset_cfg)
+        preset_cfg.pop("description", None)
+        cfg = merge_config(cfg, preset_cfg)
+
+    cfg = merge_config(cfg, cli_overrides(args))
+
+    inp = Path(args.inp).expanduser()
+    if not inp.exists():
+        die(f"Entrada não existe: {inp}")
+
+    # sizes: se CLI não forneceu e preset tem, ok; senão erro
+    sizes: List[str] = list(cfg.get("sizes") or [])
+    if not sizes:
+        die("Nenhum tamanho definido. Use --sizes ... ou defina 'sizes' no preset.")
+
+    out_dir = Path(args.outdir).expanduser() if args.outdir else (inp.parent / inp.stem)
+    ensure_dir(out_dir)
+
+    work_dir = out_dir / "_work"
+    ensure_dir(work_dir)
+
+    # debug print
+    if cfg.get("debug"):
+        print(f"DEBUG out_dir={out_dir}")
+        print(f"DEBUG work_dir={work_dir}")
+        print(f"DEBUG cfg={cfg}")
+
+    # etapa 1: fundo removido -> base.png
+    base_png = work_dir / "base.png"
+    remove_bg_to_png_alpha(inp, base_png, int(cfg["bg_fuzz"]), bool(cfg["flatten"]))
+
+    outputs: List[Path] = []
+
+    # Para cada tamanho:
+    for size_str in sizes:
+        w, h, unit = parse_size(size_str)
+        w_mm, h_mm = size_to_mm(w, h, unit)
+        dpi = int(cfg["png_dpi"])
+
+        # padding real (mm) -> px
+        pad_mm = float(cfg["cutline_margin_mm"]) if bool(cfg.get("cutline", False)) else 0.0
+        pad_px = mm_to_px(pad_mm, dpi)
+
+        # cria PNG padded (transparente)
+        padded_png = work_dir / f"padded_{size_str.replace('/', '_').replace(' ', '')}.png"
+        add_padding_png(base_png, padded_png, pad_px)
+
+        # dimensão do PNG final
+        art_w_px, art_h_px = get_png_size_via_imagemagick(padded_png)
+
+        # SVG + exports
+        tag = f"{cfg.get('mode','sticker')}_{size_str}"
+        base_name = f"{inp.stem}_{tag}".replace(" ", "_").replace("/", "_")
+        out_svg = out_dir / f"{base_name}.svg"
+        out_pdf = out_dir / f"{base_name}.pdf" if bool(cfg.get("pdf", True)) else None
+        out_eps = out_dir / f"{base_name}.eps" if bool(cfg.get("eps", False)) else None
+
+        build_svg(
+            out_svg=out_svg,
+            embedded_png=padded_png,
+            size_mm_w=w_mm,
+            size_mm_h=h_mm,
+            art_w_px=art_w_px,
+            art_h_px=art_h_px,
+            cfg=cfg,
+        )
+        outputs.append(out_svg)
+
+        # export inkscape
+        export_via_inkscape(out_svg, out_pdf, out_eps)
+        if out_pdf:
+            outputs.append(out_pdf)
+        if out_eps:
+            outputs.append(out_eps)
+
+    # manifesto
+    manifesto = out_dir / "manifesto.txt"
+    write_text(manifesto, build_manifest(cfg, inp, out_dir, outputs))
+    outputs.append(manifesto)
+
+    # zip
+    if bool(cfg.get("zip", True)):
+        zip_name = f"{inp.stem}_{cfg.get('mode','sticker')}.zip"
+        zip_path = out_dir / zip_name
+        make_zip(zip_path, out_dir)
+        outputs.append(zip_path)
+
+    # limpeza work_dir se não debug
+    if not bool(cfg.get("debug", False)):
+        try:
+            shutil.rmtree(work_dir)
+        except Exception:
+            pass
+
+    print("OK. Gerados:")
+    for p in outputs:
+        if p.exists():
+            print(f" - {p}")
+
+
+if __name__ == "__main__":
+    main()
+

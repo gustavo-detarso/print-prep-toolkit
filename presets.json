@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "author": "Gustavo de Tarso",
+  "license": "GPL-3.0-or-later",
+  "description": "Presets oficiais para geração de artes (sticker, camiseta, bandeira)",
+
+  "presets": {
+    "sticker_pequeno": {
+      "description": "Adesivo pequeno 5x5cm, 600 DPI, cutline circular + borda branca",
+      "mode": "sticker",
+      "sizes": ["5cmx5cm"],
+      "png_dpi": 600,
+      "bg_fuzz": 10,
+
+      "cutline": true,
+      "cutline_shape": "auto",
+      "cutline_margin_mm": 3.0,
+      "cutline_mm": 0.25,
+      "cutline_color": "#FF00FF",
+      "cutline_layer_name": "CutContour",
+
+      "border": true,
+      "border_mm": 2.0,
+      "border_color": "#FFFFFF",
+      "border_layer_name": "BORDER_WHITE",
+
+      "pdf": true,
+      "eps": false,
+      "zip": true,
+      "debug": false
+    },
+
+    "sticker_medio": {
+      "description": "Adesivo médio 7x7cm, 600 DPI, cutline circular + borda branca",
+      "mode": "sticker",
+      "sizes": ["7cmx7cm"],
+      "png_dpi": 600,
+      "bg_fuzz": 10,
+
+      "cutline": true,
+      "cutline_shape": "auto",
+      "cutline_margin_mm": 3.0,
+      "cutline_mm": 0.25,
+      "cutline_color": "#FF00FF",
+      "cutline_layer_name": "CutContour",
+
+      "flatten": true,
+      "border": false,
+      "border_mm": 2.5,
+      "border_color": "#FFFFFF",
+      "border_layer_name": "BORDER_WHITE",
+
+      "pdf": true,
+      "eps": false,
+      "zip": true,
+      "debug": false
+    },
+
+    "sticker_grande": {
+      "description": "Adesivo grande 12x12cm, 600 DPI, cutline circular + borda branca",
+      "mode": "sticker",
+      "sizes": ["12cmx12cm"],
+      "png_dpi": 600,
+      "bg_fuzz": 10,
+
+      "cutline": true,
+      "cutline_shape": "auto",
+      "cutline_margin_mm": 4.0,
+      "cutline_mm": 0.25,
+      "cutline_color": "#FF00FF",
+      "cutline_layer_name": "CutContour",
+
+      "border": true,
+      "border_mm": 3.0,
+      "border_color": "#FFFFFF",
+      "border_layer_name": "BORDER_WHITE",
+
+      "pdf": true,
+      "eps": false,
+      "zip": true,
+      "debug": false
+    },
+
+    "camiseta": {
+      "description": "Camiseta 30x30cm, 300 DPI, sem cutline ou borda",
+      "mode": "banner",
+      "sizes": ["30cmx30cm"],
+      "png_dpi": 300,
+      "bg_fuzz": 10,
+
+      "cutline": false,
+      "border": false,
+
+      "pdf": true,
+      "eps": false,
+      "zip": true,
+      "debug": false
+    },
+
+    "bandeira": {
+      "description": "Bandeira 150x150cm, 150 DPI, sem cutline ou borda",
+      "mode": "banner",
+      "sizes": ["150cmx150cm"],
+      "png_dpi": 150,
+      "bg_fuzz": 10,
+
+      "cutline": false,
+      "border": false,
+
+      "pdf": true,
+      "eps": false,
+      "zip": true,
+      "debug": false
+    }
+  }
+}
+

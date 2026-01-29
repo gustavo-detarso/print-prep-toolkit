@@ -1,0 +1,37 @@
+Manifesto — Vetorizador Híbrido (PNG embutido + cutline/borda vetorial)
+Autor: Gustavo de Tarso
+Licença: GPL-3.0-or-later (software)
+
+Entrada: /home/gustavodetarso/Documentos/grafica/sarues_selvagens.png
+Saída: /home/gustavodetarso/Documentos/grafica/sarues_selvagens
+
+Config (após merge defaults->preset->CLI):
+  - alpha_matte: True
+  - alpha_matte_color: white
+  - bg_fuzz: 10
+  - border: True
+  - border_color: #FFFFFF
+  - border_layer_name: BORDER_WHITE
+  - border_mm: 2.5
+  - circle_tolerance_ratio: 0.03
+  - cutline: True
+  - cutline_color: #FF00FF
+  - cutline_layer_name: CutContour
+  - cutline_margin_mm: 3.0
+  - cutline_mm: 0.25
+  - cutline_shape: auto
+  - debug: False
+  - description: Adesivo médio 7x7cm, 600 DPI, cutline circular + borda branca
+  - eps: False
+  - flatten: True
+  - mode: sticker
+  - pdf: True
+  - pdf_background: transparent
+  - png_dpi: 600
+  - sizes: ['7cmx7cm']
+  - zip: True
+
+Arquivos gerados:
+  - sarues_selvagens_7cmx7cm_padded.png
+  - sarues_selvagens_sticker_7cmx7cm.svg
+  - sarues_selvagens_sticker_7cmx7cm.pdf
